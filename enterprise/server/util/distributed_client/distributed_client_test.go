@@ -28,7 +28,7 @@ import (
 	"github.com/docker/go-units"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	dcpb "github.com/buildbuddy-io/buildbuddy/proto/distributed_cache"
@@ -1024,90 +1024,74 @@ func BenchmarkWrite(b *testing.B) {
 	}
 }
 
-type fakeWriteClient struct {
-	ctx      context.Context
-	sendErr  chan error
-	closeRsp chan struct {
-		rsp *dcpb.WriteResponse
-		err error
-	}
+// hangingWriteServer is a DistributedCache server whose Write RPC hangs
+// forever, used to test that the client's write timeout fires.
+type hangingWriteServer struct {
+	dcpb.UnimplementedDistributedCacheServer
 }
 
-func (c *fakeWriteClient) Send(*dcpb.WriteRequest) error {
-	select {
-	case err := <-c.sendErr:
-		return err
-	case <-c.ctx.Done():
-		return c.ctx.Err()
-	}
+func (s *hangingWriteServer) Write(stream dcpb.DistributedCache_WriteServer) error {
+	// Block until the client gives up.
+	<-stream.Context().Done()
+	return stream.Context().Err()
 }
 
-func (c *fakeWriteClient) CloseAndRecv() (*dcpb.WriteResponse, error) {
-	select {
-	case msg := <-c.closeRsp:
-		return msg.rsp, msg.err
-	case <-c.ctx.Done():
-		return nil, c.ctx.Err()
-	}
+func startHangingServer(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	dcpb.RegisterDistributedCacheServer(srv, &hangingWriteServer{})
+	t.Cleanup(srv.Stop)
+	go srv.Serve(lis)
+	return lis.Addr().String()
 }
 
-func (c *fakeWriteClient) Header() (metadata.MD, error) { return nil, nil }
-func (c *fakeWriteClient) Trailer() metadata.MD         { return nil }
-func (c *fakeWriteClient) CloseSend() error             { return nil }
-func (c *fakeWriteClient) Context() context.Context     { return c.ctx }
-func (c *fakeWriteClient) SendMsg(any) error            { return nil }
-func (c *fakeWriteClient) RecvMsg(any) error            { return nil }
-
-func testResourceName() *rspb.ResourceName {
-	return &rspb.ResourceName{
-		Digest: &repb.Digest{
-			Hash:      "abcd",
-			SizeBytes: 4,
-		},
-		CacheType:    rspb.CacheType_CAS,
-		InstanceName: "test",
-	}
-}
-
-func TestStreamWriteCloserWriteTimeout(t *testing.T) {
+func TestWriteTimeout(t *testing.T) {
 	flags.Set(t, "cache.distributed_cache.peer_write_timeout", time.Millisecond)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	stream := &fakeWriteClient{
-		ctx:     ctx,
-		sendErr: make(chan error),
-		closeRsp: make(chan struct {
-			rsp *dcpb.WriteResponse
-			err error
-		}),
-	}
-	wc := distributed_client.NewStreamWriteCloserForTest(ctx, cancel, stream, "peer-1", testResourceName())
+	te := getTestEnv(t, emptyUserMap)
+	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
+	require.NoError(t, err)
 
-	_, err := wc.Write([]byte("data"))
+	hangingPeer := startHangingServer(t)
+	localPeer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	c := distributed_client.New(te, te.GetCache(), localPeer)
+	require.NoError(t, c.StartListening())
+	waitUntilServerIsAlive(localPeer)
+
+	// Use a large size so writes flush through the double buffer to the
+	// underlying stream, where they'll block on the hanging server.
+	testSize := int64(10_000_000)
+	rn, buf := testdigest.RandomCASResourceBuf(t, testSize)
+	wc, err := c.RemoteWriter(ctx, hangingPeer, noHandoff, rn)
+	require.NoError(t, err)
+
+	_, err = wc.Write(buf)
 	require.Error(t, err)
 	require.True(t, status.IsDeadlineExceededError(err), "expected deadline exceeded, got %s", err)
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
-func TestStreamWriteCloserCommitCloseAndRecvTimeout(t *testing.T) {
+func TestCommitTimeout(t *testing.T) {
 	flags.Set(t, "cache.distributed_cache.peer_write_timeout", time.Millisecond)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	stream := &fakeWriteClient{
-		ctx:     ctx,
-		sendErr: make(chan error, 1),
-		closeRsp: make(chan struct {
-			rsp *dcpb.WriteResponse
-			err error
-		}),
-	}
-	stream.sendErr <- nil
-	wc := distributed_client.NewStreamWriteCloserForTest(ctx, cancel, stream, "peer-1", testResourceName())
+	te := getTestEnv(t, emptyUserMap)
+	ctx, err := prefix.AttachUserPrefixToContext(context.Background(), te.GetAuthenticator())
+	require.NoError(t, err)
 
-	err := wc.Commit()
+	hangingPeer := startHangingServer(t)
+	localPeer := fmt.Sprintf("localhost:%d", testport.FindFree(t))
+	c := distributed_client.New(te, te.GetCache(), localPeer)
+	require.NoError(t, c.StartListening())
+	waitUntilServerIsAlive(localPeer)
+
+	rn, _ := testdigest.RandomCASResourceBuf(t, 4)
+	wc, err := c.RemoteWriter(ctx, hangingPeer, noHandoff, rn)
+	require.NoError(t, err)
+
+	err = wc.Commit()
 	require.Error(t, err)
 	require.True(t, status.IsDeadlineExceededError(err), "expected deadline exceeded, got %s", err)
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
 func BenchmarkRead(b *testing.B) {

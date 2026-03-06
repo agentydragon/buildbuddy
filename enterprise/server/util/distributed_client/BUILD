@@ -34,12 +34,9 @@ go_library(
 
 go_test(
     name = "distributed_client_test",
-    srcs = [
-        "distributed_client_test.go",
-        "export_test.go",
-    ],
-    embed = [":distributed_client"],
+    srcs = ["distributed_client_test.go"],
     deps = [
+        ":distributed_client",
         "//proto:distributed_cache_go_proto",
         "//proto:remote_execution_go_proto",
         "//proto:resource_go_proto",
@@ -53,13 +50,12 @@ go_test(
         "//server/util/compression",
         "//server/util/log",
         "//server/util/prefix",
-        "//server/util/rpcutil",
         "//server/util/status",
         "//server/util/testing/flags",
         "@com_github_docker_go_units//:go-units",
         "@com_github_google_go_cmp//cmp",
         "@com_github_stretchr_testify//require",
-        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//:grpc",
         "@org_golang_google_protobuf//testing/protocmp",
     ],
 )

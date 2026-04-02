@@ -29,11 +29,15 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/server/util/compression"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/proto"
+	"github.com/buildbuddy-io/buildbuddy/server/util/quota"
 	"github.com/buildbuddy-io/buildbuddy/server/util/region"
+	"github.com/buildbuddy-io/buildbuddy/server/util/status"
 	"github.com/buildbuddy-io/buildbuddy/server/util/subdomain"
 	"github.com/buildbuddy-io/buildbuddy/server/util/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 
+	apipb "github.com/buildbuddy-io/buildbuddy/proto/api/v1"
+	bbspb "github.com/buildbuddy-io/buildbuddy/proto/buildbuddy_service"
 	ctxpb "github.com/buildbuddy-io/buildbuddy/proto/context"
 	requestcontext "github.com/buildbuddy-io/buildbuddy/server/util/request_context"
 )
@@ -44,6 +48,20 @@ var (
 )
 
 const contentSecurityPolicyReportingEndpointName = "csp-endpoint"
+
+type rpcNameContextKeyType struct{}
+
+var (
+	// Context key which holds the full gRPC method name parsed from the HTTP
+	// path
+	rpcNameContextKey = rpcNameContextKeyType{}
+
+	BuildBuddyServicePathPrefix = "/rpc/BuildBuddyService/"
+	APIServicePathPrefix        = "/api/v1/"
+
+	buildBuddyServiceGRPCPrefix = "/" + bbspb.BuildBuddyService_ServiceDesc.ServiceName + "/"
+	apiServiceGRPCPrefix        = "/" + apipb.ApiService_ServiceDesc.ServiceName + "/"
+)
 
 func getContentSecurityPolicyHeaderValue(nonce string) string {
 	var regionConnectSrcs []string
@@ -276,6 +294,31 @@ func Authenticate(env environment.Env, next http.Handler) http.Handler {
 	})
 }
 
+// setRPCNameInContext converts an HTTP RPC route to the canonical full RPC
+// name and stores it in the request context for later interceptors (e.g. quota,
+// capabilities filter).
+//
+// Examples:
+//
+//	/rpc/BuildBuddyService/SearchInvocation -> /buildbuddy.service.BuildBuddyService/SearchInvocation
+//	/api/v1/Run -> /api.v1.ApiService/Run
+func setRPCNameInContext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, BuildBuddyServicePathPrefix):
+			r = r.WithContext(context.WithValue(r.Context(), rpcNameContextKey, buildBuddyServiceGRPCPrefix+strings.TrimPrefix(r.URL.Path, BuildBuddyServicePathPrefix)))
+		case strings.HasPrefix(r.URL.Path, APIServicePathPrefix):
+			r = r.WithContext(context.WithValue(r.Context(), rpcNameContextKey, apiServiceGRPCPrefix+strings.TrimPrefix(r.URL.Path, APIServicePathPrefix)))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func getRPCName(ctx context.Context) (string, bool) {
+	rpcName, ok := ctx.Value(rpcNameContextKey).(string)
+	return rpcName, ok
+}
+
 func AuthorizeSelectedGroupRole(env environment.Env, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -296,6 +339,29 @@ func AuthorizeIP(env environment.Env, next http.Handler) http.Handler {
 				return
 			}
 			r = r.WithContext(newCtx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func ApplyQuota(env environment.Env, next http.Handler) http.Handler {
+	qm := env.GetQuotaManager()
+	if qm == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpcName, ok := getRPCName(r.Context())
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if err := qm.Allow(r.Context(), quota.GetRPCKey(rpcName), 1); err != nil {
+			httpStatus := http.StatusInternalServerError
+			if status.IsResourceExhaustedError(err) {
+				httpStatus = http.StatusTooManyRequests
+			}
+			http.Error(w, err.Error(), httpStatus)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -444,8 +510,8 @@ func routeLabel(r *http.Request) string {
 	if strings.HasPrefix(path, "/favicon/") {
 		return "/favicon/[...]"
 	}
-	if strings.HasPrefix(path, "/rpc/BuildBuddyService/") {
-		return "/rpc/BuildBuddyService/[...]"
+	if strings.HasPrefix(path, BuildBuddyServicePathPrefix) {
+		return BuildBuddyServicePathPrefix + "[...]"
 	}
 	if strings.HasPrefix(path, "/invocation/") {
 		return "/invocation/[...]"
@@ -504,10 +570,15 @@ func wrapHandler(env environment.Env, next http.Handler, wrapFns *[]wrapFn) http
 	return handler
 }
 
-func WrapAuthenticatedExternalProtoletHandler(env environment.Env, httpPrefix string, handlers *protolet.HTTPHandlers) http.Handler {
+// WrapAuthenticatedExternalProtoletHandler wraps an authenticated protolet HTTP
+// handler. Use this for RPCs served by protolet, such as /rpc/BuildBuddyService/*
+// and most /api/v1/* routes.
+func WrapAuthenticatedExternalProtoletHandler(env environment.Env, handlers *protolet.HTTPHandlers) http.Handler {
 	return wrapHandler(env, handlers.RequestHandler, &[]wrapFn{
 		Gzip,
 		func(h http.Handler) http.Handler { return AuthorizeSelectedGroupRole(env, h) },
+		func(h http.Handler) http.Handler { return ApplyQuota(env, h) },
+		setRPCNameInContext,
 		func(h http.Handler) http.Handler { return AuthorizeIP(env, h) },
 		func(h http.Handler) http.Handler { return Authenticate(env, h) },
 		// The request message is parsed before authentication since the request_context
@@ -519,6 +590,26 @@ func WrapAuthenticatedExternalProtoletHandler(env environment.Env, httpPrefix st
 		ClientIP,
 		Subdomain,
 		region.CORS,
+		RecoverAndAlert,
+	})
+}
+
+// WrapAuthenticatedExternalAPIRPCHandler wraps an authenticated API HTTP
+// handler that is not served by protolet, such as /api/v1/GetFile.
+func WrapAuthenticatedExternalAPIRPCHandler(env environment.Env, next http.Handler) http.Handler {
+	return wrapHandler(env, next, &[]wrapFn{
+		Zstd,
+		Gzip,
+		func(h http.Handler) http.Handler { return AuthorizeIP(env, h) },
+		func(h http.Handler) http.Handler { return ApplyQuota(env, h) },
+		setRPCNameInContext,
+		func(h http.Handler) http.Handler { return Authenticate(env, h) },
+		RequestContextFromURL,
+		func(h http.Handler) http.Handler { return SetSecurityHeaders(h) },
+		LogRequest,
+		RequestID,
+		ClientIP,
+		Subdomain,
 		RecoverAndAlert,
 	})
 }

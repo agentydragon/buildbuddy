@@ -223,6 +223,7 @@ echo "hello world"
 				},
 			}
 			setupOpts.BBClient = clientWrapper
+			setupOpts.OnFailure = failureMode
 
 			exitCode, execErr := stream_run_logs.Execute(ws+"/echo.sh", *setupOpts)
 
